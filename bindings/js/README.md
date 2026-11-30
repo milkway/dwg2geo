@@ -42,7 +42,7 @@ The result mirrors dwg2geo's `EmbedResult`:
 | `feature_count`, `model_space_entities` | totals |
 | `converted` / `skipped` / `failed` | per-entity-type outcome counts with reasons |
 | `warnings` | conversion warnings |
-| `bbox` | `[minx, miny, maxx, maxy]` or `null` |
+| `bbox` | `[minx, miny, maxx, maxy]` or `undefined` |
 | `source_sha256` | hash of the input bytes (audit trail) |
 | `geodata` | the drawing's GEODATA (geographic location) object summary, or `undefined` — coordinate type, design/reference points, units, and the first 240 chars of its coordinate-system definition (WKT or MapGuide XML) |
 | `crs_text_hints` | text strings from **any** space (model, paper-space layouts, block definitions, INSERT attribute values) that mention a CRS keyword (`UTM`, `SIRGAS`, `SAD69`, `WGS`, `FUSO`, `ZONE`, `DATUM`, `EPSG`, …), each as `{ text, space, entity_type, handle }`, capped at 32 — e.g. a title block's `"UTM - SIRGAS-2000 - MC 33º W - FUSO 25 SUL"` |

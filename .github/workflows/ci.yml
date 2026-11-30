@@ -63,6 +63,23 @@ jobs:
       - name: Test (native-reproject)
         run: cargo test --features native-reproject
 
+  # The wasm and Python bindings are separate workspace members that plain
+  # `cargo test` skips (default-members); without this they first compile in
+  # the release workflow, after the tag is already pushed.
+  bindings:
+    name: bindings compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Check wasm binding
+        run: cargo check --locked -p dwg2geo-wasm --target wasm32-unknown-unknown
+      - name: Check Python binding
+        run: cargo check --locked -p dwg2geo-python
+
   # License gate: cargo-about fails if any native-backend dependency carries a
   # license outside the allowlist in about.toml, catching a newly introduced
   # copyleft dependency before it ships. See docs/LICENSING.md.

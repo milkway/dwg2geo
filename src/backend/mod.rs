@@ -81,6 +81,48 @@ pub(crate) fn validate_input(input: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Refuse to run when a file this conversion writes, replaces or removes is
+/// one of its own inputs. The output-collision check only covers the output
+/// path, and only without --force; the temporary output, the report and the
+/// kept intermediate DXF derive their names from it and would otherwise be
+/// removed or overwritten without asking. Paths are compared after resolving
+/// symlinks; a path that does not exist yet cannot be an input.
+pub(crate) fn check_input_not_clobbered(request: &ConvertRequest<'_>) -> Result<()> {
+    let mut written = vec![
+        (request.output.to_path_buf(), "output"),
+        (
+            append_suffix(request.output, ".partial"),
+            "temporary output",
+        ),
+        (crate::report::report_path(request.output), "report"),
+    ];
+    if request.keep_intermediate {
+        written.push((
+            append_suffix(request.output, ".intermediate.dxf"),
+            "intermediate DXF",
+        ));
+    }
+    let mut sources = vec![(request.input, "input drawing")];
+    if let Some(boundary) = request.validate_boundary {
+        sources.push((boundary, "reference boundary"));
+    }
+
+    for (source, source_role) in sources {
+        let Ok(source_identity) = fs::canonicalize(source) else {
+            continue;
+        };
+        for (path, role) in &written {
+            if fs::canonicalize(path).is_ok_and(|identity| identity == source_identity) {
+                bail!(
+                    "the {role} path {} is the {source_role} itself; choose a different output path",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_output_collision(output: &Path, force: bool) -> Result<()> {
     if output.exists() && !force {
         bail!(
@@ -132,7 +174,55 @@ pub(crate) fn ensure_nonempty_output(output: &Path) -> Result<()> {
 mod tests {
     use std::path::Path;
 
-    use super::append_suffix;
+    use super::{ConvertRequest, OutputFormat, append_suffix, check_input_not_clobbered};
+
+    fn request<'a>(input: &'a Path, output: &'a Path) -> ConvertRequest<'a> {
+        ConvertRequest {
+            input,
+            output,
+            source_crs: None,
+            target_crs: "EPSG:4326",
+            allow_local_coordinates: true,
+            force: true,
+            keep_intermediate: true,
+            include_layers: &[],
+            exclude_layers: &[],
+            output_format: OutputFormat::GeoJson,
+            source_units: None,
+            allow_suspect_extents: false,
+            control_points: &[],
+            validate_boundary: None,
+            polygonize_closed: false,
+            curve_tolerance: None,
+            preserve_inserts: false,
+        }
+    }
+
+    #[test]
+    fn refuses_outputs_and_auxiliary_files_that_are_the_input() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let output = directory.path().join("plan.geojson");
+        for name in [
+            "plan.geojson",
+            "plan.geojson.partial",
+            "plan.geojson.report.json",
+            "plan.geojson.intermediate.dxf",
+        ] {
+            let input = directory.path().join(name);
+            std::fs::write(&input, b"drawing").expect("write input");
+            let error = check_input_not_clobbered(&request(&input, &output))
+                .expect_err("colliding input must be refused");
+            assert!(
+                error.to_string().contains("input drawing"),
+                "{name}: {error}"
+            );
+            std::fs::remove_file(&input).expect("remove input");
+        }
+
+        let input = directory.path().join("plan.dwg");
+        std::fs::write(&input, b"drawing").expect("write input");
+        check_input_not_clobbered(&request(&input, &output)).expect("distinct paths pass");
+    }
 
     #[test]
     fn append_suffix_keeps_full_file_name() {

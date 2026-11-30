@@ -531,6 +531,25 @@ fn survey_entities(document: &CadDocument) -> Survey {
     survey
 }
 
+/// One conversion warning when the DWG reader reported errors while parsing
+/// (records it could not read), or None when it reported none. The
+/// conversion accounting only covers the entities the reader delivered; this
+/// is the trace of what it did not. Only error notifications count: the
+/// reader's "warning" level is progress logging (file version, section map)
+/// present on every clean drawing. `inspect` lists every notification.
+pub(crate) fn reader_notification_warning(document: &CadDocument) -> Option<String> {
+    let mut errors = document
+        .notifications
+        .iter()
+        .filter(|notification| matches!(notification.notification_type, NotificationType::Error));
+    let first = errors.next()?;
+    Some(format!(
+        "the DWG reader reported {} errors while parsing; drawing content may be missing from the conversion; first: {}",
+        errors.count() + 1,
+        first.message
+    ))
+}
+
 fn summarize_notifications(document: &CadDocument) -> NotificationSummary {
     let mut summary = NotificationSummary {
         errors: 0,

@@ -81,3 +81,15 @@ fn convert_bytes_produces_valid_local_geojson() {
 fn convert_bytes_rejects_garbage() {
     assert!(dwg2geo::backend::native::convert_bytes(b"not a dwg file", false, None).is_err());
 }
+
+#[test]
+fn convert_bytes_rejects_non_positive_or_non_finite_curve_tolerance() {
+    for tolerance in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let error = dwg2geo::backend::native::convert_bytes(b"irrelevant", false, Some(tolerance))
+            .expect_err("invalid tolerance must be rejected");
+        assert!(
+            error.to_string().contains("curve_tolerance"),
+            "tolerance {tolerance}: {error}"
+        );
+    }
+}

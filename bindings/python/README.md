@@ -32,6 +32,10 @@ The result dict mirrors dwg2geo's `EmbedResult`:
 | `warnings` | conversion warnings |
 | `bbox` | `[minx, miny, maxx, maxy]` or `None` |
 | `source_sha256` | hash of the input bytes (audit trail) |
+| `geodata` | the drawing's GEODATA (geographic location) object summary, or `None` — coordinate type, design/reference points, units, and the first 240 chars of its coordinate-system definition (WKT or MapGuide XML) |
+| `crs_text_hints` | text strings from **any** space (model, paper-space layouts, block definitions, INSERT attribute values) that mention a CRS keyword (`UTM`, `SIRGAS`, `SAD69`, `WGS`, `FUSO`, `ZONE`, `DATUM`, `EPSG`, …), each as `{text, space, entity_type, handle}`, capped at 32 |
+
+`curve_tolerance` must be a positive number of drawing units; anything else raises `ValueError`.
 
 Features carry resolved CAD style metadata (`layer`, `color_rgb`, `color_index`, `linetype`, `lineweight_mm`, text properties…). Coordinates are **local** — georeference with e.g. [pyproj](https://pyproj4.github.io/pyproj/) using the drawing's known CRS; dwg2geo never guesses one:
 

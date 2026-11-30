@@ -16,7 +16,7 @@ use wasm_bindgen::prelude::*;
 /// source_sha256, geodata, crs_text_hints }`. Reprojection is the caller's
 /// responsibility (e.g. proj4js) — this function never guesses a CRS. What
 /// it does surface is every CRS *declaration* the drawing carries: the
-/// GEODATA object (`geodata`, or `null`) and text strings from any space
+/// GEODATA object (`geodata`, or `undefined`) and text strings from any space
 /// that mention a CRS keyword (`crs_text_hints`, e.g. a title block's
 /// "UTM - SIRGAS 2000 - FUSO 25 SUL"), for the caller to interpret.
 #[wasm_bindgen]

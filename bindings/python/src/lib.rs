@@ -8,7 +8,10 @@ use pyo3::prelude::*;
 /// Returns a dict shaped like dwg2geo's `EmbedResult`: ``geojson`` (str,
 /// FeatureCollection in local drawing coordinates), ``feature_count``,
 /// ``model_space_entities``, ``converted``/``skipped``/``failed`` (lists of
-/// per-entity-type outcomes), ``warnings``, ``bbox`` and ``source_sha256``.
+/// per-entity-type outcomes), ``warnings``, ``bbox``, ``source_sha256``,
+/// ``geodata`` (the drawing's GEODATA object summary, or ``None``) and
+/// ``crs_text_hints`` (text strings that mention a CRS keyword). The last two
+/// report what the drawing declares; no CRS is ever applied.
 /// Coordinates are local — reproject with your own tooling (pyproj etc.);
 /// dwg2geo never guesses a CRS.
 #[pyfunction]
@@ -19,9 +22,13 @@ fn convert(
     polygonize_closed: bool,
     curve_tolerance: Option<f64>,
 ) -> PyResult<Py<PyAny>> {
-    let result =
-        ::dwg2geo::backend::native::convert_bytes(data, polygonize_closed, curve_tolerance)
-            .map_err(|error| PyValueError::new_err(format!("{error:#}")))?;
+    // The conversion is pure Rust over an immutable `bytes` buffer: release
+    // the GIL so other Python threads keep running during a large drawing.
+    let result = py
+        .detach(|| {
+            ::dwg2geo::backend::native::convert_bytes(data, polygonize_closed, curve_tolerance)
+        })
+        .map_err(|error| PyValueError::new_err(format!("{error:#}")))?;
     let object = pythonize::pythonize(py, &result)
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
     Ok(object.unbind())
@@ -36,7 +43,7 @@ fn convert_file(
     polygonize_closed: bool,
     curve_tolerance: Option<f64>,
 ) -> PyResult<Py<PyAny>> {
-    let bytes = std::fs::read(&path).map_err(|error| {
+    let bytes = py.detach(|| std::fs::read(&path)).map_err(|error| {
         PyValueError::new_err(format!("cannot read {}: {error}", path.display()))
     })?;
     convert(py, &bytes, polygonize_closed, curve_tolerance)

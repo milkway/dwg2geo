@@ -11,6 +11,8 @@ set -eu
 CODE="${1:-3552205}"
 OUT="${2:-samples/sorocaba-limite-municipal.geojson}"
 
+mkdir -p "$(dirname "$OUT")"
+
 curl -fsS \
   -H "Accept: application/vnd.geo+json" \
   "https://servicodados.ibge.gov.br/api/v3/malhas/municipios/${CODE}?formato=application/vnd.geo%2Bjson&qualidade=intermediaria" \

@@ -21,8 +21,25 @@ env:
   ACTIONS_RUNNER_FORCE_ACTIONS_NODE_VERSION: node24
 
 jobs:
+  # Guard: the tag must match the crate version, or the archives would be
+  # named after one version and contain a binary that reports another.
+  # release-packages.yml applies the same rule to the registry uploads.
+  versions:
+    name: check versions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches the crate version
+        run: |
+          core=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          echo "core=$core ref=$GITHUB_REF_NAME"
+          [ "v$core" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME != v$core"; exit 1; }
+
   build:
     name: build (${{ matrix.target }})
+    needs: versions
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

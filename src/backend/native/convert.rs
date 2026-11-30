@@ -73,6 +73,29 @@ fn ccw_sweep(start_angle: f64, end_angle: f64) -> Option<f64> {
 /// Hard cap on nested INSERT expansion depth.
 const MAX_BLOCK_DEPTH: usize = 16;
 
+/// Hard cap on block-content entities placed per drawing, summed over every
+/// INSERT cell and DIMENSION block. Block references multiply: a MINSERT
+/// grid is `columns x rows` (two u16 counts) and nested blocks compound per
+/// level, so a small or malformed file can describe billions of placements.
+/// A reference that would cross the cap fails as a whole, with a reason,
+/// instead of being expanded in part.
+const MAX_BLOCK_ENTITY_PLACEMENTS: usize = 10_000_000;
+
+/// Charge `cells x entities` placements against the per-drawing budget.
+/// Returns false, charging nothing, when the reference does not fit. An
+/// empty block still costs one unit per cell, so a huge grid of an empty
+/// block cannot spin for free.
+fn reserve_block_placements(used: &mut usize, cells: usize, entities: usize, limit: usize) -> bool {
+    let cost = cells.saturating_mul(entities.max(1));
+    match used.checked_add(cost) {
+        Some(total) if total <= limit => {
+            *used = total;
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Geometry-mapping options resolved from the CLI.
 struct GeometryOptions {
     polygonize_closed: bool,
@@ -384,6 +407,7 @@ pub fn convert(request: &ConvertRequest<'_>) -> Result<()> {
     }
 
     validate_input(request.input)?;
+    crate::backend::check_input_not_clobbered(request)?;
     check_output_collision(request.output, request.force)?;
     ensure_parent_directory(request.output)?;
 
@@ -413,6 +437,7 @@ pub fn convert(request: &ConvertRequest<'_>) -> Result<()> {
 
     let parse_started = Instant::now();
     let (document, read_mode, read_errors) = read_document(request.input)?;
+    warnings.extend(super::reader_notification_warning(&document));
     steps.push(Step {
         purpose: "native DWG parse".to_string(),
         command: "(in-process acadrust reader)".to_string(),
@@ -518,7 +543,16 @@ pub fn convert(request: &ConvertRequest<'_>) -> Result<()> {
                 let started = Instant::now();
                 feature
                     .geometry
-                    .transform(&|x, y| Ok(calibration.apply((x, y))))
+                    .transform(&|x, y| {
+                        let (cx, cy) = calibration.apply((x, y));
+                        if cx.is_finite() && cy.is_finite() {
+                            Ok((cx, cy))
+                        } else {
+                            Err(anyhow::anyhow!(
+                                "calibrating ({x}, {y}) produced a non-finite coordinate"
+                            ))
+                        }
+                    })
                     .with_context(|| format!("while calibrating feature {}", feature.id))?;
                 calibrate_elapsed += started.elapsed();
             }
@@ -663,7 +697,17 @@ pub fn convert(request: &ConvertRequest<'_>) -> Result<()> {
             .flush()
             .with_context(|| format!("cannot write output {}", partial.display())),
     };
-    if let Err(error) = write_result.and_then(|()| ensure_nonempty_output(&partial)) {
+    // A GeoJSON text sequence with no features is an empty file, and a valid
+    // one: deliver it with the report that says why nothing converted.
+    let must_be_nonempty = request.output_format == OutputFormat::GeoJson;
+    let write_result = write_result.and_then(|()| {
+        if must_be_nonempty {
+            ensure_nonempty_output(&partial)
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(error) = write_result {
         let _ = fs::remove_file(&partial);
         return Err(error);
     }
@@ -1039,6 +1083,23 @@ impl BoundaryIndex {
                 });
             }
         });
+        // Without a crossing, each boundary ring lies wholly inside or wholly
+        // outside a polygon feature, so one vertex per ring decides it. A
+        // ring inside the feature means the feature covers a hole of the
+        // boundary, or swallows the boundary itself: its vertices alone say
+        // "inside" or "outside", but the areas only partly coincide.
+        if !crossed {
+            crossed = feature.geometry.polygon_rings().into_iter().any(|rings| {
+                self.polygons.iter().flatten().any(|boundary_ring| {
+                    rings
+                        .iter()
+                        .filter(|ring| ring_contains_point(ring, boundary_ring[0]))
+                        .count()
+                        % 2
+                        == 1
+                })
+            });
+        }
         let bucket = match (in_count, out_count, crossed) {
             (_, _, true) => &mut tally.partial,
             (_, 0, false) => &mut tally.inside,
@@ -1266,6 +1327,9 @@ struct Extraction {
     inserts_expanded: usize,
     /// DIMENSION entities expanded into their dimension-block geometry.
     dimension_blocks_expanded: usize,
+    /// Block-content entity placements charged so far against
+    /// [`MAX_BLOCK_ENTITY_PLACEMENTS`].
+    block_entity_placements: usize,
     /// Top-level model-space entities dropped by --include/--exclude-layers.
     excluded_by_layer_filter: usize,
     /// Top-level model-space entities encountered.
@@ -1581,6 +1645,20 @@ fn process_insert(
 
     let columns = insert.column_count.max(1);
     let rows = insert.row_count.max(1);
+    if !reserve_block_placements(
+        &mut extraction.block_entity_placements,
+        usize::from(columns).saturating_mul(usize::from(rows)),
+        record.entity_handles.len(),
+        MAX_BLOCK_ENTITY_PLACEMENTS,
+    ) {
+        record_outcome(
+            &mut extraction.failed,
+            "INSERT".to_string(),
+            block_budget_reason(),
+            &id,
+        );
+        return Ok(());
+    }
     let multi = columns > 1 || rows > 1;
     let instance_scale = insert
         .x_scale()
@@ -1667,6 +1745,12 @@ fn process_insert(
     Ok(())
 }
 
+fn block_budget_reason() -> String {
+    format!(
+        "block expansion would exceed the limit of {MAX_BLOCK_ENTITY_PLACEMENTS} block entity placements per drawing"
+    )
+}
+
 /// Expand a DIMENSION into the geometry of its dimension block.
 ///
 /// DXF DIMENSION group 2 names "the block that contains the entities that
@@ -1751,6 +1835,21 @@ fn process_dimension(
             &mut extraction.failed,
             entity_type,
             format!("block nesting deeper than {MAX_BLOCK_DEPTH} levels"),
+            &id,
+        );
+        return Ok(());
+    }
+
+    if !reserve_block_placements(
+        &mut extraction.block_entity_placements,
+        1,
+        record.entity_handles.len(),
+        MAX_BLOCK_ENTITY_PLACEMENTS,
+    ) {
+        record_outcome(
+            &mut extraction.failed,
+            entity_type,
+            block_budget_reason(),
             &id,
         );
         return Ok(());
@@ -2046,6 +2145,13 @@ fn convert_face3d(face: &acadrust::entities::Face3D, placement: &Placement) -> E
     }
     if ring.first() != ring.last() {
         ring.push(ring[0]);
+    }
+    // Corners can be distinct and still enclose nothing in the output plane:
+    // collinear, or a face seen edge-on once z is dropped.
+    if ring_is_zero_area(&ring) {
+        return EntityOutcome::Skipped(
+            "degenerate face: encloses no area in the output plane".to_string(),
+        );
     }
     if signed_area(&ring) < 0.0 {
         ring.reverse();
@@ -2364,6 +2470,13 @@ fn convert_solid(solid: &acadrust::entities::Solid, placement: &Placement) -> En
     if ring.first() != ring.last() {
         ring.push(ring[0]);
     }
+    // Corners can be distinct and still enclose nothing in the output plane:
+    // collinear, or a face seen edge-on once z is dropped.
+    if ring_is_zero_area(&ring) {
+        return EntityOutcome::Skipped(
+            "degenerate face: encloses no area in the output plane".to_string(),
+        );
+    }
     if signed_area(&ring) < 0.0 {
         ring.reverse();
     }
@@ -2425,8 +2538,6 @@ fn convert_hatch(
             "hatch has no valid boundary loops after repair".to_string(),
         );
     }
-    let dropped = hatch.paths.len() - loops.len();
-
     // Lift every ring from the OCS plane to WCS, then through the placement.
     let ocs_to_wcs = Matrix3::arbitrary_axis(hatch.normal);
     let mut max_abs_z: f64 = 0.0;
@@ -2440,8 +2551,19 @@ fn convert_hatch(
             };
             ring.push(position);
         }
+        // A loop valid in its own plane can collapse once placed and
+        // projected (a hatch seen edge-on, a zero-scale insert).
+        if ring_is_zero_area(&ring) {
+            warnings
+                .push("boundary loop dropped: encloses no area in the output plane".to_string());
+            continue;
+        }
         rings.push(ring);
     }
+    if rings.is_empty() {
+        return EntityOutcome::Skipped("hatch encloses no area in the output plane".to_string());
+    }
+    let dropped = hatch.paths.len() - rings.len();
 
     let geometry = assemble_hatch_polygons(rings);
     push_z_warning(&mut warnings, max_abs_z);
@@ -2707,7 +2829,6 @@ fn boundary_edge_points(
             if domain_end <= domain_start {
                 return Err("spline boundary edge with an empty parameter domain".to_string());
             }
-            let spans = control_count - degree;
             *approximated = true;
             let Some(NurbsSampling {
                 points,
@@ -2719,7 +2840,6 @@ fn boundary_edge_points(
                 &homogeneous,
                 domain_start,
                 domain_end,
-                spans,
                 options.curve_tolerance,
             )
             else {
@@ -3404,6 +3524,19 @@ fn finish_coordinates(
         if ring.first() != ring.last() {
             ring.push(ring[0]);
         }
+        // A closed path whose vertices are collinear encloses nothing and is
+        // not a valid polygon ring; it is still a drawn line, so keep it as
+        // one instead of dropping it.
+        if ring_is_zero_area(&ring) {
+            warnings.push(
+                "closed path encloses no area; emitted as a line instead of a polygon".to_string(),
+            );
+            return EntityOutcome::Converted {
+                geometry: CadGeometry::Line(ring),
+                extra_properties,
+                warnings,
+            };
+        }
         // RFC 7946: exterior rings are counter-clockwise.
         if signed_area(&ring) < 0.0 {
             ring.reverse();
@@ -3668,44 +3801,69 @@ fn convert_ellipse(
 const SPLINE_SEGMENTS_PER_SPAN: usize = 2;
 const SPLINE_MIN_SEGMENTS: usize = 8;
 
-/// Uniform NURBS sampling with the smallest segment count (doubling from a
-/// span-based floor) whose estimated chord error meets `tolerance`. The
-/// error estimate is the deviation of the curve at each segment's parameter
-/// midpoint from the segment chord's midpoint — the standard subdivision
-/// bound for smooth curves. Returns the 3D samples, the segment count used,
-/// and whether the tolerance was met before the segment cap; None when
-/// evaluation produces a non-finite or zero-weight point.
-#[allow(clippy::too_many_arguments)]
+/// NURBS sampling aligned to the knot vector, with the smallest per-piece
+/// segment count (doubling from a floor) whose estimated chord error meets
+/// `tolerance`.
+///
+/// The curve is one smooth polynomial (or rational) piece between
+/// consecutive distinct knots, and may turn sharply only at a knot. Every
+/// distinct knot inside the domain is therefore a sample, and each piece is
+/// subdivided uniformly; sampling the whole domain uniformly instead can step
+/// over a short piece entirely and report a met tolerance for a curve it
+/// never saw. The error estimate is the distance from the curve at the
+/// quarter, half and three-quarter parameters of each segment to that
+/// segment's chord, so a symmetric S-shaped segment whose midpoint happens to
+/// sit on the chord is still measured.
+///
+/// Returns the 3D samples, the segment count used, and whether the tolerance
+/// was met before the segment cap ([`MAX_ARC_SEGMENTS`], or the floor when
+/// the spline has more pieces than that); None when evaluation produces a
+/// non-finite or zero-weight point.
 fn sample_nurbs_with_tolerance(
     degree: usize,
     knots: &[f64],
     homogeneous: &[[f64; 4]],
     domain_start: f64,
     domain_end: f64,
-    spans: usize,
     tolerance: f64,
 ) -> Option<NurbsSampling> {
-    let mut segments =
-        (spans * SPLINE_SEGMENTS_PER_SPAN).clamp(SPLINE_MIN_SEGMENTS, MAX_ARC_SEGMENTS);
+    let mut breakpoints = vec![domain_start];
+    let mut previous = domain_start;
+    for &knot in knots {
+        if knot > previous && knot < domain_end {
+            breakpoints.push(knot);
+            previous = knot;
+        }
+    }
+    breakpoints.push(domain_end);
+    let pieces = breakpoints.len() - 1;
+
+    let floor = SPLINE_SEGMENTS_PER_SPAN.max(SPLINE_MIN_SEGMENTS.div_ceil(pieces));
+    let cap = MAX_ARC_SEGMENTS.max(pieces.saturating_mul(floor));
+    let mut per_piece = floor;
     loop {
-        let mut points = Vec::with_capacity(segments + 1);
-        for i in 0..=segments {
-            let t = domain_start + (domain_end - domain_start) * (i as f64) / (segments as f64);
-            points.push(evaluate_nurbs(t, degree, knots, homogeneous)?);
+        let segments = pieces.saturating_mul(per_piece);
+        let mut parameters = Vec::with_capacity(segments + 1);
+        for piece in breakpoints.windows(2) {
+            for i in 0..per_piece {
+                parameters.push(piece[0] + (piece[1] - piece[0]) * (i as f64) / (per_piece as f64));
+            }
+        }
+        parameters.push(domain_end);
+
+        let mut points = Vec::with_capacity(parameters.len());
+        for t in &parameters {
+            points.push(evaluate_nurbs(*t, degree, knots, homogeneous)?);
         }
 
         let mut max_error: f64 = 0.0;
         for i in 0..segments {
-            let t_mid =
-                domain_start + (domain_end - domain_start) * (i as f64 + 0.5) / (segments as f64);
-            let on_curve = evaluate_nurbs(t_mid, degree, knots, homogeneous)?;
-            let (a, b) = (points[i], points[i + 1]);
-            let chord_mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0, (a.2 + b.2) / 2.0);
-            let error = ((on_curve.0 - chord_mid.0).powi(2)
-                + (on_curve.1 - chord_mid.1).powi(2)
-                + (on_curve.2 - chord_mid.2).powi(2))
-            .sqrt();
-            max_error = max_error.max(error);
+            let (t0, t1) = (parameters[i], parameters[i + 1]);
+            for fraction in [0.25, 0.5, 0.75] {
+                let on_curve =
+                    evaluate_nurbs(t0 + (t1 - t0) * fraction, degree, knots, homogeneous)?;
+                max_error = max_error.max(distance_to_segment(on_curve, points[i], points[i + 1]));
+            }
         }
 
         if max_error <= tolerance {
@@ -3715,15 +3873,33 @@ fn sample_nurbs_with_tolerance(
                 tolerance_met: true,
             });
         }
-        if segments >= MAX_ARC_SEGMENTS {
+        if segments.saturating_mul(2) > cap {
             return Some(NurbsSampling {
                 points,
                 segments,
                 tolerance_met: false,
             });
         }
-        segments = (segments * 2).min(MAX_ARC_SEGMENTS);
+        per_piece *= 2;
     }
+}
+
+/// Distance from `point` to the segment `a`-`b` in 3D.
+fn distance_to_segment(point: (f64, f64, f64), a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
+    let ab = (b.0 - a.0, b.1 - a.1, b.2 - a.2);
+    let ap = (point.0 - a.0, point.1 - a.1, point.2 - a.2);
+    let length_squared = ab.0 * ab.0 + ab.1 * ab.1 + ab.2 * ab.2;
+    let along = if length_squared > 0.0 {
+        ((ap.0 * ab.0 + ap.1 * ab.1 + ap.2 * ab.2) / length_squared).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let offset = (
+        ap.0 - ab.0 * along,
+        ap.1 - ab.1 * along,
+        ap.2 - ab.2 * along,
+    );
+    (offset.0 * offset.0 + offset.1 * offset.1 + offset.2 * offset.2).sqrt()
 }
 
 /// Result of [`sample_nurbs_with_tolerance`].
@@ -3796,7 +3972,6 @@ fn convert_spline(
         return EntityOutcome::Skipped("spline has an empty parameter domain".to_string());
     }
 
-    let spans = control_count - degree;
     let Some(NurbsSampling {
         points,
         segments,
@@ -3807,7 +3982,6 @@ fn convert_spline(
         &homogeneous,
         domain_start,
         domain_end,
-        spans,
         options.curve_tolerance,
     )
     else {
@@ -3838,7 +4012,7 @@ fn convert_spline(
         ));
     } else {
         warnings.push(format!(
-            "spline tessellation capped at {MAX_ARC_SEGMENTS} segments; chord tolerance not met"
+            "spline tessellation capped at {segments} segments; chord tolerance not met"
         ));
     }
     finish_coordinates(
@@ -3870,8 +4044,19 @@ fn evaluate_nurbs(
 
     // Zero-denominator detection must scale with the knot domain: an
     // absolute epsilon misreads tiny-but-valid knot spans as repeated knots.
-    let knot_scale = knots.iter().fold(0.0f64, |max, knot| max.max(knot.abs()));
+    // The scale is the extent of the knot vector, not its magnitude: knots
+    // offset far from zero keep valid spans that a magnitude-based epsilon
+    // would zero out.
+    let knot_scale = match (knots.first(), knots.last()) {
+        (Some(first), Some(last)) => (last - first).abs(),
+        _ => 0.0,
+    };
     let knot_epsilon = knot_scale * f64::EPSILON;
+    // Likewise a zero weight is zero relative to the weights in use: scaling
+    // every weight by a common factor leaves the curve unchanged.
+    let weight_scale = control
+        .iter()
+        .fold(0.0f64, |max, point| max.max(point[3].abs()));
 
     let mut d: Vec<[f64; 4]> = (0..=degree).map(|j| control[j + span - degree]).collect();
     for r in 1..=degree {
@@ -3891,7 +4076,7 @@ fn evaluate_nurbs(
     }
 
     let [x, y, z, w] = d[degree];
-    if w.abs() <= f64::EPSILON || !(x / w).is_finite() || !(y / w).is_finite() {
+    if w.abs() <= f64::EPSILON * weight_scale || !(x / w).is_finite() || !(y / w).is_finite() {
         return None;
     }
     Some((x / w, y / w, z / w))
@@ -4145,21 +4330,28 @@ fn text_vertical_alignment_name(
 }
 
 /// Rotation of a text baseline after the placement transform, in degrees.
-/// Model-space text keeps its stored rotation verbatim; block content gets
-/// the direction of the transformed baseline (well-defined even under
-/// non-uniform scale), normalized to [0, 360).
+/// The stored rotation is an angle in the entity's OCS. Model-space text
+/// whose OCS is the world frame keeps it verbatim; text with any other
+/// extrusion (a mirrored text has normal 0,0,-1) and block content get the
+/// direction of the transformed baseline (well-defined even under
+/// non-uniform scale), normalized to [0, 360), so the angle is in the same
+/// frame as the feature's coordinates.
 fn effective_rotation_degrees(
     rotation: f64,
     ocs_to_wcs: Option<&Matrix3>,
     placement: &Placement,
 ) -> f64 {
-    if placement.block_path.is_empty() {
-        return rotation.to_degrees();
-    }
     let (sin, cos) = rotation.sin_cos();
-    let mut direction = Vector3::new(cos, sin, 0.0);
-    if let Some(matrix) = ocs_to_wcs {
-        direction = matrix.transform_point(direction);
+    let ocs_direction = Vector3::new(cos, sin, 0.0);
+    let direction = match ocs_to_wcs {
+        Some(matrix) => matrix.transform_point(ocs_direction),
+        None => ocs_direction,
+    };
+    let world_frame = direction.x == ocs_direction.x
+        && direction.y == ocs_direction.y
+        && direction.z == ocs_direction.z;
+    if placement.block_path.is_empty() && world_frame {
+        return rotation.to_degrees();
     }
     let placed = placement.matrix.apply_linear(direction);
     if !placed.x.is_finite() || !placed.y.is_finite() || placed.x.hypot(placed.y) <= f64::EPSILON {
@@ -4323,6 +4515,22 @@ fn strip_mtext_codes(raw: &str) -> String {
                 }
                 Some('L') | Some('l') | Some('O') | Some('o') | Some('K') | Some('k')
                 | Some('X') => {}
+                // `\U+XXXX`: a Unicode code point as four hex digits.
+                Some('U') => {
+                    let mut lookahead = chars.clone();
+                    let decoded = (lookahead.next() == Some('+'))
+                        .then(|| lookahead.by_ref().take(4).collect::<String>())
+                        .filter(|digits| digits.len() == 4)
+                        .and_then(|digits| u32::from_str_radix(&digits, 16).ok())
+                        .and_then(char::from_u32);
+                    match decoded {
+                        Some(character) => {
+                            plain.push(character);
+                            chars = lookahead;
+                        }
+                        None => plain.push('U'),
+                    }
+                }
                 Some(other) => plain.push(other),
                 None => {}
             },
@@ -4378,7 +4586,11 @@ fn is_finite(vector: &Vector3) -> bool {
 /// An OCS extrusion normal must be finite and robustly nonzero; feeding a
 /// zero vector to the arbitrary-axis transform silently collapses geometry.
 fn valid_normal(normal: &Vector3) -> bool {
-    is_finite(normal) && normal.length() > 1e-12
+    // The length itself must be finite: components near f64::MAX are finite
+    // but overflow the length, and normalizing by infinity yields a zero
+    // axis that collapses the geometry onto the origin.
+    let length = normal.length();
+    is_finite(normal) && length.is_finite() && length > 1e-12
 }
 
 fn count_distinct(coordinates: &[(f64, f64)]) -> usize {
@@ -4499,6 +4711,10 @@ pub const MAX_CRS_TEXT_HINTS: usize = 32;
 pub(crate) fn crs_text_hints(document: &CadDocument) -> Vec<CrsTextHint> {
     let mut hints: Vec<CrsTextHint> = Vec::new();
     let push = |hints: &mut Vec<CrsTextHint>, text: &str, space, entity_type, handle: String| {
+        // Checked per string: one INSERT can carry many attribute values.
+        if hints.len() >= MAX_CRS_TEXT_HINTS {
+            return;
+        }
         let plain = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if plain.is_empty() || !mentions_crs_keyword(&plain) {
             return;
@@ -4585,7 +4801,17 @@ pub fn convert_bytes(
 ) -> Result<EmbedResult> {
     use sha2::{Digest, Sha256};
 
+    // Same rule the CLI enforces for --curve-tolerance; embedders reach this
+    // function directly, and a non-positive or non-finite tolerance would
+    // otherwise degrade every arc to a single chord without a warning.
+    if let Some(tolerance) = curve_tolerance {
+        if !tolerance.is_finite() || tolerance <= 0.0 {
+            bail!("curve_tolerance must be a positive number of drawing units, got {tolerance}");
+        }
+    }
+
     let (document, _read_mode, mut warnings) = super::read_stream(bytes)?;
+    warnings.extend(super::reader_notification_warning(&document));
 
     let options = GeometryOptions {
         polygonize_closed,
@@ -4622,6 +4848,7 @@ pub fn convert_bytes(
             "source_sha256": source_sha256,
         }),
     );
+    let feature_count = features.len();
     let collection = FeatureCollection {
         bbox: None,
         features,
@@ -4639,7 +4866,6 @@ pub fn convert_bytes(
         ));
     }
 
-    let feature_count = collection_len(&geojson);
     Ok(EmbedResult {
         feature_count,
         model_space_entities: extraction.model_space_entities,
@@ -4657,18 +4883,6 @@ pub fn convert_bytes(
         crs_text_hints: crs_text_hints(&document),
         geojson,
     })
-}
-
-/// Count the Feature objects in a serialized collection without reparsing the
-/// geometry (the string was just produced from a known-shaped collection).
-fn collection_len(geojson: &str) -> usize {
-    serde_json::from_str::<serde_json::Value>(geojson)
-        .ok()
-        .and_then(|v| {
-            v.get("features")
-                .and_then(|f| f.as_array().map(|a| a.len()))
-        })
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -6330,6 +6544,212 @@ mod tests {
             "{ids:?}"
         );
         assert_ne!(ids[0], ids[1]);
+    }
+
+    #[test]
+    fn oversized_minsert_grid_fails_instead_of_expanding() {
+        use acadrust::entities::Insert;
+        use acadrust::types::Vector3;
+
+        let mut document = CadDocument::with_version(DxfVersion::AC1027);
+        add_block(
+            &mut document,
+            "CELL",
+            Vector3::ZERO,
+            vec![EntityType::Point(Point::from_coords(0.0, 0.0, 0.0))],
+        );
+
+        // 65535 x 65535 cells: far past the placement budget.
+        let mut insert = Insert::new("CELL", Vector3::ZERO);
+        insert.column_count = u16::MAX;
+        insert.row_count = u16::MAX;
+        document
+            .add_entity(EntityType::Insert(insert))
+            .expect("add insert");
+
+        let extraction = extract(&document, &opts(false)).expect("extract");
+
+        assert!(extraction.features.is_empty());
+        assert!(
+            extraction
+                .failed
+                .keys()
+                .any(|(entity_type, reason)| entity_type == "INSERT"
+                    && reason.contains("block entity placements")),
+            "failed outcomes: {:?}",
+            extraction.failed.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            extraction.model_space_entities,
+            extraction.top_level_accounted
+        );
+    }
+
+    #[test]
+    fn block_placement_budget_charges_cells_times_entities() {
+        let mut used = 0;
+        assert!(super::reserve_block_placements(&mut used, 2, 3, 10));
+        assert_eq!(used, 6);
+        // Would reach 12: refused, nothing charged.
+        assert!(!super::reserve_block_placements(&mut used, 2, 3, 10));
+        assert_eq!(used, 6);
+        // An empty block still costs one unit per cell.
+        assert!(super::reserve_block_placements(&mut used, 4, 0, 10));
+        assert_eq!(used, 10);
+        assert!(!super::reserve_block_placements(
+            &mut used,
+            usize::MAX,
+            usize::MAX,
+            10
+        ));
+    }
+
+    #[test]
+    fn spline_sampling_keeps_a_spike_between_closely_spaced_knots() {
+        // Degree 1: the curve is the control polygon, with a spike to y=100
+        // inside 3% of the parameter domain. Uniform sampling of the whole
+        // domain steps over it.
+        let knots = [0.0, 0.0, 0.01, 0.02, 0.03, 1.0, 1.0];
+        let control = [
+            [0.0, 0.0, 0.0, 1.0],
+            [0.01, 0.0, 0.0, 1.0],
+            [0.02, 100.0, 0.0, 1.0],
+            [0.03, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 1.0],
+        ];
+        let sampling = super::sample_nurbs_with_tolerance(1, &knots, &control, 0.0, 1.0, 0.05)
+            .expect("finite samples");
+
+        assert!(sampling.tolerance_met);
+        let peak = sampling
+            .points
+            .iter()
+            .fold(f64::MIN, |max, point| max.max(point.1));
+        assert!((peak - 100.0).abs() < 1e-9, "peak y = {peak}");
+    }
+
+    #[test]
+    fn mtext_unicode_escapes_decode_to_the_character() {
+        assert_eq!(super::strip_mtext_codes("45\\U+00B0 N"), "45\u{b0} N");
+        // Not a code point escape: kept as before.
+        assert_eq!(super::strip_mtext_codes("\\Uxyz"), "Uxyz");
+        assert_eq!(super::strip_mtext_codes("\\U+12"), "U+12");
+    }
+
+    #[test]
+    fn collinear_closed_polyline_stays_a_line_when_polygonizing() {
+        let outcome = super::finish_coordinates(
+            vec![(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)],
+            true,
+            false,
+            &opts(true),
+            &super::Placement::model_space(),
+            Vec::new(),
+        );
+        match outcome {
+            super::EntityOutcome::Converted {
+                geometry, warnings, ..
+            } => {
+                assert!(matches!(geometry, CadGeometry::Line(_)), "{geometry:?}");
+                assert!(warnings.iter().any(|w| w.contains("encloses no area")));
+            }
+            other => panic!("expected a converted line, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn overflowing_normal_is_not_valid() {
+        use acadrust::types::Vector3;
+        assert!(!super::valid_normal(&Vector3::new(1e308, 1e308, 0.0)));
+        assert!(super::valid_normal(&Vector3::new(0.0, 0.0, -1.0)));
+    }
+
+    #[test]
+    fn nurbs_evaluation_is_invariant_to_weight_scale_and_knot_offset() {
+        // A straight degree-1 segment from (0,0) to (10,0).
+        let reference = super::evaluate_nurbs(
+            0.5,
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[[0.0, 0.0, 0.0, 1.0], [10.0, 0.0, 0.0, 1.0]],
+        )
+        .expect("reference point");
+        assert!((reference.0 - 5.0).abs() < 1e-12);
+
+        // Every weight scaled by 1e-20: same curve.
+        let scale = 1e-20;
+        let scaled = super::evaluate_nurbs(
+            0.5,
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[[0.0, 0.0, 0.0, scale], [10.0 * scale, 0.0, 0.0, scale]],
+        )
+        .expect("scaled weights still evaluate");
+        assert!((scaled.0 - 5.0).abs() < 1e-9, "{scaled:?}");
+
+        // Knots offset to 1e16, where the representable spacing is 2.
+        let offset = 1e16;
+        let shifted = super::evaluate_nurbs(
+            offset + 2.0,
+            1,
+            &[offset, offset, offset + 2.0, offset + 2.0],
+            &[[0.0, 0.0, 0.0, 1.0], [10.0, 0.0, 0.0, 1.0]],
+        )
+        .expect("offset knots still evaluate");
+        assert!((shifted.0 - 10.0).abs() < 1e-9, "{shifted:?}");
+    }
+
+    #[test]
+    fn mirrored_model_space_text_reports_its_world_rotation() {
+        use acadrust::types::{Matrix3, Vector3};
+
+        let model = super::Placement::model_space();
+        let world = Matrix3::arbitrary_axis(Vector3::new(0.0, 0.0, 1.0));
+        let mirrored = Matrix3::arbitrary_axis(Vector3::new(0.0, 0.0, -1.0));
+        let stored = 30f64.to_radians();
+
+        // World-frame OCS: the stored angle, bit for bit.
+        assert_eq!(
+            super::effective_rotation_degrees(stored, Some(&world), &model),
+            stored.to_degrees()
+        );
+        // Mirrored OCS (x axis is -X): the baseline points the other way.
+        let rotation = super::effective_rotation_degrees(stored, Some(&mirrored), &model);
+        assert!((rotation - 150.0).abs() < 1e-9, "{rotation}");
+    }
+
+    #[test]
+    fn boundary_check_sees_a_polygon_covering_a_hole_or_the_whole_boundary() {
+        let square =
+            |min: f64, max: f64| vec![(min, min), (max, min), (max, max), (min, max), (min, min)];
+        let index = super::BoundaryIndex {
+            path: "boundary".to_string(),
+            polygons: vec![vec![square(0.0, 10.0), square(4.0, 6.0)]],
+        };
+        let classify = |ring: Vec<(f64, f64)>| {
+            let mut tally = super::BoundaryTally::default();
+            let feature = super::CadFeature {
+                id: "f".to_string(),
+                entity_type: "LWPOLYLINE".to_string(),
+                handle: "1".to_string(),
+                layer: "0".to_string(),
+                source_layer: None,
+                block_path: Vec::new(),
+                extra_properties: Vec::new(),
+                warnings: Vec::new(),
+                geometry: CadGeometry::Polygon(vec![ring]),
+            };
+            index.classify(&feature, &mut tally);
+            (tally.inside, tally.partial, tally.outside)
+        };
+
+        // Covers the hole: every vertex is inside, no edge crosses.
+        assert_eq!(classify(square(2.0, 8.0)), (0, 1, 0));
+        // Swallows the boundary: every vertex is outside, no edge crosses.
+        assert_eq!(classify(square(-5.0, 15.0)), (0, 1, 0));
+        // Genuinely inside and genuinely outside are unchanged.
+        assert_eq!(classify(square(1.0, 3.0)), (1, 0, 0));
+        assert_eq!(classify(square(20.0, 30.0)), (0, 0, 1));
     }
 
     #[test]

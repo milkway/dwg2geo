@@ -136,6 +136,7 @@ pub fn convert(request: &ConvertRequest<'_>) -> Result<()> {
     debug_assert!(request.validate_boundary.is_none());
 
     validate_input(request.input)?;
+    super::check_input_not_clobbered(request)?;
     check_output_collision(request.output, request.force)?;
     ensure_parent_directory(request.output)?;
 
@@ -278,8 +279,8 @@ fn convert_with_reprojection(
         .arg("-O")
         .arg("DXF")
         .arg("-o")
-        .arg(&dxf_path)
-        .arg(request.input);
+        .arg(positional(&dxf_path))
+        .arg(positional(request.input));
     record_run(
         run_checked(
             dwgread,
@@ -306,7 +307,7 @@ fn convert_with_reprojection(
         ogr2ogr.arg("-where").arg(clause);
     }
 
-    ogr2ogr.arg(partial).arg(&dxf_path);
+    ogr2ogr.arg(positional(partial)).arg(positional(&dxf_path));
     record_run(
         run_checked(
             ogr2ogr,
@@ -344,8 +345,8 @@ fn convert_local_coordinates(
         .arg("-O")
         .arg("GeoJSON")
         .arg("-o")
-        .arg(partial)
-        .arg(request.input);
+        .arg(positional(partial))
+        .arg(positional(request.input));
 
     record_run(
         run_checked(dwgread, "LibreDWG direct GeoJSON conversion", None)?,
@@ -354,6 +355,17 @@ fn convert_local_coordinates(
         warnings,
     );
     Ok(())
+}
+
+/// A path as a command-line argument the tool cannot mistake for an option:
+/// dwgread and ogr2ogr read any argument starting with `-` as a flag, so a
+/// relative path like `-plan.dwg` goes out as `./-plan.dwg`.
+fn positional(path: &Path) -> PathBuf {
+    if path.as_os_str().to_string_lossy().starts_with('-') {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    }
 }
 
 /// Restrict the GDAL route to a layer subset via an attribute filter on the
@@ -412,6 +424,82 @@ struct ExternalFeature {
 struct ExternalGeometry {
     #[serde(rename = "type")]
     kind: String,
+    /// Checked while parsing, never stored.
+    #[serde(default)]
+    #[allow(dead_code)]
+    coordinates: NumericCoordinates,
+    #[serde(default)]
+    geometries: Vec<ExternalGeometry>,
+}
+
+/// GeoJSON geometry types (RFC 7946 section 1.4).
+const GEOMETRY_TYPES: &[&str] = &[
+    "Point",
+    "MultiPoint",
+    "LineString",
+    "MultiLineString",
+    "Polygon",
+    "MultiPolygon",
+    "GeometryCollection",
+];
+
+impl ExternalGeometry {
+    /// The first geometry type, here or nested in a collection, that GeoJSON
+    /// does not define.
+    fn unknown_type(&self) -> Option<&str> {
+        if !GEOMETRY_TYPES.contains(&self.kind.as_str()) {
+            return Some(&self.kind);
+        }
+        self.geometries
+            .iter()
+            .find_map(ExternalGeometry::unknown_type)
+    }
+}
+
+/// A `coordinates` member that parses only as numbers nested in arrays. A
+/// tool can exit successfully and still write `null` (or a string) where a
+/// coordinate belongs; that is well-formed JSON and not a geometry.
+#[derive(Default)]
+struct NumericCoordinates;
+
+impl<'de> Deserialize<'de> for NumericCoordinates {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = NumericCoordinates;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a coordinate number or nested arrays of coordinate numbers")
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                if value.is_finite() {
+                    Ok(NumericCoordinates)
+                } else {
+                    Err(E::custom("non-finite coordinate"))
+                }
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(NumericCoordinates)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(NumericCoordinates)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> Result<Self::Value, A::Error> {
+                while sequence.next_element::<NumericCoordinates>()?.is_some() {}
+                Ok(NumericCoordinates)
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 fn summarize_external_output(path: &Path) -> Result<ExternalSummary> {
@@ -426,6 +514,13 @@ fn summarize_external_output(path: &Path) -> Result<ExternalSummary> {
 
     let mut geometry_type_counts = BTreeMap::new();
     for feature in &collection.features {
+        if let Some(unknown) = feature
+            .geometry
+            .as_ref()
+            .and_then(ExternalGeometry::unknown_type)
+        {
+            bail!("the conversion tool produced a geometry of unknown type {unknown:?}");
+        }
         let geometry_type = feature
             .geometry
             .as_ref()
@@ -566,7 +661,18 @@ fn bounded_excerpt(bytes: &[u8], max_bytes: usize) -> Option<String> {
 mod tests {
     use std::ffi::OsStr;
 
-    use super::{bounded_text, layer_where_clause, render_arg};
+    use super::{bounded_text, layer_where_clause, positional, render_arg};
+
+    #[test]
+    fn dash_leading_paths_cannot_be_read_as_options() {
+        use std::path::Path;
+        assert_eq!(positional(Path::new("-plan.dwg")), Path::new("./-plan.dwg"));
+        assert_eq!(positional(Path::new("plan.dwg")), Path::new("plan.dwg"));
+        assert_eq!(
+            positional(Path::new("/tmp/-plan.dwg")),
+            Path::new("/tmp/-plan.dwg")
+        );
+    }
 
     #[test]
     fn quotes_arguments_with_spaces() {
@@ -616,6 +722,42 @@ mod tests {
 
         let error = super::ensure_well_formed_json(file.path()).expect_err("nan output must fail");
         assert!(error.to_string().contains("malformed JSON"));
+    }
+
+    fn summarize(json: &str) -> anyhow::Result<crate::report::ExternalSummary> {
+        let mut file = tempfile::NamedTempFile::new().expect("temporary file");
+        std::io::Write::write_all(&mut file, json.as_bytes()).expect("write fixture");
+        super::summarize_external_output(file.path())
+    }
+
+    #[test]
+    fn rejects_geometries_that_are_json_but_not_geojson() {
+        for geometry in [
+            r#"{"type":"Point","coordinates":[null,0]}"#,
+            r#"{"type":"Point","coordinates":null}"#,
+            r#"{"type":"LineString","coordinates":[[0,0],["1",1]]}"#,
+            r#"{"type":"Blob","coordinates":[0,0]}"#,
+            r#"{"type":"GeometryCollection","geometries":[{"type":"Point","coordinates":[0,null]}]}"#,
+        ] {
+            let json = format!(
+                r#"{{"type":"FeatureCollection","features":[{{"type":"Feature","geometry":{geometry}}}]}}"#
+            );
+            assert!(summarize(&json).is_err(), "accepted {geometry}");
+        }
+    }
+
+    #[test]
+    fn accepts_valid_and_null_geometries() {
+        let summary = summarize(
+            r#"{"type":"FeatureCollection","features":[
+                {"type":"Feature","geometry":{"type":"Point","coordinates":[1,2.5]}},
+                {"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}},
+                {"type":"Feature","geometry":{"type":"GeometryCollection","geometries":[{"type":"Point","coordinates":[0,0,3]}]}},
+                {"type":"Feature","geometry":null}
+            ]}"#,
+        )
+        .expect("valid collection");
+        assert_eq!(summary.total_features, 4);
     }
 
     #[test]
